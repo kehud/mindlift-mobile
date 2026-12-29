@@ -16,7 +16,7 @@ describe('SummaryPage completed Session integration', () => {
     } as WorkoutSession;
     const workoutSessionService = jasmine.createSpyObj<WorkoutSessionService>(
       'WorkoutSessionService',
-      ['getCurrentSession', 'clearSession'],
+      ['getCurrentSession', 'clearSession', 'dismissLiveActivity'],
     );
     workoutSessionService.getCurrentSession.and.returnValue(completedSession);
 
@@ -36,5 +36,8 @@ describe('SummaryPage completed Session integration', () => {
     await page.ionViewWillEnter();
 
     expect(page.session).toBe(completedSession);
+    expect(workoutSessionService.dismissLiveActivity).not.toHaveBeenCalled();
+    await page.done();
+    expect(workoutSessionService.dismissLiveActivity).toHaveBeenCalledBefore(workoutSessionService.clearSession);
   });
 });

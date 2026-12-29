@@ -25,7 +25,7 @@ describe('WorkoutEngineService', () => {
 
   it('runs a generated 10-minute workout with a 60-second warm-up and completes at 600 seconds', fakeAsync(() => {
     const timeline = generateWorkoutTimeline({
-      workoutType: 'strength', durationMinutes: 10, plannedDurationSeconds: 600,
+      workoutType: 'full-body', durationMinutes: 10, plannedDurationSeconds: 600,
       coachingTone: 'calm', language: 'he', mainGoal: 'stay focused',
     }, new WorkoutContentService().getCueTemplates());
     service.initialize(timeline);
@@ -33,7 +33,7 @@ describe('WorkoutEngineService', () => {
 
     expect(expectSnapshot().activeStepId).toBe(timeline.steps[0].id);
     expect(expectSnapshot().remainingSeconds).toBe(600);
-    expect(expectSnapshot().currentCue?.templateId).toBe('female_relaxed_warmup_01');
+    expect(expectSnapshot().currentCue?.templateId).toMatch(/^female_relaxed_warmup_opening_/);
     expect(expectSnapshot().currentCue?.audioId).toBe(timeline.audio[0].id);
     tick(59000);
     expect(expectSnapshot().activeStepId).toBe(timeline.steps[0].id);
@@ -521,9 +521,9 @@ function createTimeline(
     id: 'test-timeline',
     version: 1,
     source: 'generated',
-    workoutType: 'strength',
+    workoutType: 'full-body',
     durationMinutes: 10,
-    coachingTone: 'supportive',
+    coachingTone: 'high-energy',
     language: 'en',
     title: 'Test Timeline',
     mainGoal: 'stay focused',

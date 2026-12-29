@@ -3,6 +3,9 @@
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "outDir": "./out-tsc/spec",
+    "paths": {
+      "@capacitor/preferences": ["src/testing/preferences.mock.ts"]
+    },
     "types": [
       "jasmine"
     ]

@@ -23,6 +23,7 @@ export class WorkoutAudioAdapter implements OnDestroy {
   private readonly nativeErrorListener: Promise<PluginListenerHandle | null> | null = null;
   private activeAudio: HTMLAudioElement | null = null;
   private activeNativeSourceUrl: string | null = null;
+  private onFinished?: () => void;
   private paused = false;
   private playAttempt = 0;
 
@@ -44,25 +45,43 @@ export class WorkoutAudioAdapter implements OnDestroy {
     }
   }
 
-  handlePresentedCue(cue: WorkoutCue, audio?: WorkoutAudio): void {
+  handlePresentedCue(cue: WorkoutCue, audio?: WorkoutAudio, onFinished?: () => void): void {
     if (!cue.audioId || !audio?.sourceUrl || cue.audioId !== audio.id) {
+      onFinished?.();
       return;
     }
 
     const presentationKey = JSON.stringify([cue.id, audio.id]);
 
     if (this.presentedAudio.has(presentationKey)) {
+      onFinished?.();
       return;
     }
 
     this.presentedAudio.add(presentationKey);
     this.stop();
+    this.onFinished = onFinished;
 
     if (this.useNativeAudio) {
       this.activeNativeSourceUrl = audio.sourceUrl;
 
       if (!this.paused) {
-        this.playNative(audio.sourceUrl);
+        if (!onFinished) {
+          this.playNative(audio.sourceUrl);
+          return;
+        }
+        const sourceUrl = audio.sourceUrl;
+        const attempt = this.playAttempt;
+        void Promise.all([this.nativeEndedListener, this.nativeErrorListener]).then(listeners => {
+          if (this.playAttempt !== attempt || this.activeNativeSourceUrl !== sourceUrl) {
+            return;
+          }
+          if (listeners.some(listener => !listener)) {
+            this.finishPlayback();
+            return;
+          }
+          this.playNative(sourceUrl);
+        });
       }
 
       return;
@@ -70,13 +89,13 @@ export class WorkoutAudioAdapter implements OnDestroy {
 
     const element = this.createAudio();
     this.activeAudio = element;
-    element.src = audio.sourceUrl;
     element.onended = element.onerror = () => {
       if (this.activeAudio === element) {
-        this.stop();
+        this.finishPlayback();
       }
     };
 
+    element.src = audio.sourceUrl;
     if (!this.paused) {
       this.play(element);
     }
@@ -114,7 +133,14 @@ export class WorkoutAudioAdapter implements OnDestroy {
     }
   }
 
+  private finishPlayback(): void {
+    const notify = this.onFinished;
+    this.stop();
+    notify?.();
+  }
+
   stop(): void {
+    this.onFinished = undefined;
     const element = this.activeAudio;
     this.activeAudio = null;
     const nativeSourceUrl = this.activeNativeSourceUrl;
@@ -151,7 +177,7 @@ export class WorkoutAudioAdapter implements OnDestroy {
     const handleFailure = () => {
       // An old rejection must not stop a replacement clip or a later resume.
       if (this.activeAudio === element && this.playAttempt === attempt) {
-        this.stop();
+        this.finishPlayback();
       }
     };
 
@@ -173,7 +199,7 @@ export class WorkoutAudioAdapter implements OnDestroy {
       console.error('Failed to start native coaching audio.', error);
 
       if (this.activeNativeSourceUrl === sourceUrl && this.playAttempt === attempt) {
-        this.activeNativeSourceUrl = null;
+        this.handleNativeCompletion(sourceUrl);
       }
     });
   }
@@ -197,7 +223,7 @@ export class WorkoutAudioAdapter implements OnDestroy {
       console.error('Failed to resume native coaching audio.', error);
 
       if (this.activeNativeSourceUrl === sourceUrl && this.playAttempt === attempt) {
-        this.activeNativeSourceUrl = null;
+        this.handleNativeCompletion(sourceUrl);
       }
     });
   }
@@ -209,11 +235,11 @@ export class WorkoutAudioAdapter implements OnDestroy {
   }
 
   private handleNativeCompletion(sourceUrl: string | undefined): void {
-    if (sourceUrl && this.activeNativeSourceUrl !== sourceUrl) {
+    if (!this.activeNativeSourceUrl || (sourceUrl && this.activeNativeSourceUrl !== sourceUrl)) {
       return;
     }
 
     this.activeNativeSourceUrl = null;
-    this.playAttempt += 1;
+    this.finishPlayback();
   }
 }

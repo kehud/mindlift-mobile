@@ -2,6 +2,7 @@ import { Component, computed, effect, inject, signal } from '@angular/core';
 import { Router } from '@angular/router';
 import { AlertController } from '@ionic/angular';
 
+import { LanguageDirectionService } from '../core/i18n/language-direction.service';
 import type { WorkoutEngineRuntimeSnapshot } from '../core/workout-engine/models/workout-engine-runtime.models';
 import type { WorkoutStep } from '../core/workout-engine/models/workout-timeline.models';
 import { WorkoutEngineService } from '../core/workout-engine/workout-engine.service';
@@ -27,6 +28,12 @@ export class ActiveWorkoutPage {
   private readonly workoutHistory = inject(WorkoutHistoryService);
   private readonly workoutSessionService = inject(WorkoutSessionService);
 
+  private readonly language = inject(LanguageDirectionService).language;
+  readonly guidanceCue = this.workoutSessionService.guidanceCue;
+  readonly skipLabel = computed(() => this.language() === 'he' ? 'דילוג לסיכום' : 'Skip to Summary');
+  readonly completedLabel = computed(() => this.language() === 'he' ? 'האימון הסתיים' : 'Workout complete');
+
+  private historyWrite: Promise<void> | null = null;
   private navigatingToSummary = false;
   private finishWorkoutPromise: Promise<void> | null = null;
   private readonly sessionState = signal<WorkoutSession | null>(null);
@@ -54,6 +61,10 @@ export class ActiveWorkoutPage {
   readonly activeStep = computed(() => this.getActiveStep(this.session(), this.snapshot()));
   readonly cueContent = computed<ActiveCueContent>(() => {
     const snapshot = this.snapshot();
+    const guidance = this.guidanceCue();
+    if (guidance) {
+      return { title: this.completedLabel(), text: guidance.text };
+    }
     const step = this.activeStep();
     const cue = snapshot?.currentCue;
 
@@ -81,16 +92,22 @@ export class ActiveWorkoutPage {
     const snapshot = this.snapshot();
 
     if (
-      snapshot?.status === 'completed'
+      !this.isLoading()
+      && snapshot?.status === 'completed'
       && snapshot.completionReason === 'timeline_completed'
     ) {
-      void this.finishWorkout();
+      // Apply completion even if this effect runs before the session audio effect.
+      this.finalizeSession();
+      if (!this.guidanceCue()) {
+        void this.finishWorkout();
+      }
     }
   });
 
   async ionViewWillEnter(): Promise<void> {
     this.navigatingToSummary = false;
     this.finishWorkoutPromise = null;
+    this.historyWrite = null;
     this.isLoading.set(true);
 
     const session = await this.workoutSessionService.initializeFromSetup();
@@ -101,6 +118,10 @@ export class ActiveWorkoutPage {
     if (!session) {
       await this.router.navigateByUrl('/workout-setup', { replaceUrl: true });
     }
+  }
+
+  skipGuidance(): void {
+    this.workoutSessionService.skipGuidance();
   }
 
   togglePause(): void {
@@ -126,6 +147,10 @@ export class ActiveWorkoutPage {
   }
 
   async canLeaveActiveWorkout(): Promise<boolean> {
+    if (this.guidanceCue()) {
+      this.skipGuidance();
+      return false;
+    }
     if (!this.shouldConfirmWorkoutExit()) {
       return true;
     }
@@ -156,15 +181,32 @@ export class ActiveWorkoutPage {
     return role === 'destructive';
   }
 
-  private async completeAndNavigate(): Promise<void> {
-    this.sessionState.set(this.workoutSessionService.completeCurrentSession());
-    const session = this.session();
-
-    if (session?.status === 'completed') {
-      await this.workoutHistory.saveCompletedWorkout(session);
+  private finalizeSession(): void {
+    if (!this.historyWrite) {
+      const session = this.workoutSessionService.completeCurrentSession();
+      this.sessionState.set(session);
+      this.historyWrite = this.saveHistory(session);
     }
+  }
 
+  private async completeAndNavigate(): Promise<void> {
+    this.finalizeSession();
+    // Guidance can finish or be skipped even while an offline history write is pending.
+    if (!this.session()?.timeline?.completion.guidance?.length || this.snapshot()?.completionReason !== 'timeline_completed') {
+      await this.historyWrite;
+    }
     await this.navigateToSummary();
+  }
+
+  private async saveHistory(session: WorkoutSession | null): Promise<void> {
+    if (session?.status === 'completed' && !this.workoutSessionService.isHistorySaved()) {
+      try {
+        await this.workoutHistory.saveCompletedWorkout(session);
+        this.workoutSessionService.markHistorySaved(session);
+      } catch (error) {
+        console.error('Unable to save workout history.', error);
+      }
+    }
   }
 
   private getActiveStep(

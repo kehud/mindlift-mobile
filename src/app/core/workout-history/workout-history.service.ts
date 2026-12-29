@@ -77,11 +77,14 @@ export class WorkoutHistoryService {
 
     try {
       const workoutUid = this.resolveUid(uid);
+      // Timeline IDs identify reusable plans; the start time identifies this session.
+      // Keep the ID stable so retrying a save targets the same workout record.
+      const workoutId = `${session.timeline.id}_${session.startedAt.getTime()}`;
       const timestamp = new Date();
 
       if (this.isNativePlatform) {
         await FirebaseFirestore.setDocument({
-          reference: this.workoutPath(workoutUid, session.timeline.id),
+          reference: this.workoutPath(workoutUid, workoutId),
           data: {
             ...this.toWorkoutData(session),
             startedAt: session.startedAt.toISOString(),
@@ -104,7 +107,7 @@ export class WorkoutHistoryService {
       };
 
       await setDoc(
-        this.workoutRef(workoutUid, session.timeline.id),
+        this.workoutRef(workoutUid, workoutId),
         workout,
         { merge: true },
       );

@@ -1,5 +1,6 @@
 import { DOCUMENT } from '@angular/common';
 import { discardPeriodicTasks, fakeAsync, flushMicrotasks, TestBed, tick } from '@angular/core/testing';
+import { Preferences } from '@capacitor/preferences';
 
 import { LanguageDirectionService } from '../i18n/language-direction.service';
 import { WorkoutAudioAdapter } from '../workout-engine/workout-audio.adapter';
@@ -23,16 +24,16 @@ describe('WorkoutSessionService completion integration', () => {
       ['prefillFromOnboardingProfile', 'isCompleteSetup', 'getSnapshot'],
     );
     workoutSetupState.prefillFromOnboardingProfile.and.resolveTo({
-      workoutType: 'strength',
+      workoutType: 'full-body',
       durationMinutes: 10,
-      coachingTone: 'supportive',
+      coachingTone: 'high-energy',
       mainGoal: 'stay focused',
     });
     workoutSetupState.isCompleteSetup.and.returnValue(true);
     workoutSetupState.getSnapshot.and.returnValue({
-      workoutType: 'strength',
+      workoutType: 'full-body',
       durationMinutes: 10,
-      coachingTone: 'supportive',
+      coachingTone: 'high-energy',
       mainGoal: 'stay focused',
     });
 
@@ -83,13 +84,13 @@ describe('WorkoutSessionService completion integration', () => {
     expect(session.timeline.coachingTone).toBe('calm');
     expect(session.timeline.workoutType).toBe(setup.workoutType!);
     expect(session.timeline.steps[0].type).toBe('warmup');
-    expect(opening.templateId).toBe('female_relaxed_warmup_01');
-    expect(opening.text).toBe('הגעת לאימון, זה כבר הניצחון הראשון שלך.');
+    expect(opening.templateId).toMatch(/^female_relaxed_warmup_opening_/);
+    expect(opening.text.length).toBeGreaterThan(0);
     expect(opening.offsetSeconds).toBe(0);
     expect(opening.audioId).toBeDefined();
     expect(audio).toEqual(jasmine.objectContaining({
       voiceKey: 'female',
-      sourceUrl: 'assets/audio/female/relaxed/warmup/female_relaxed_warmup_01.mp3',
+      sourceUrl: `assets/audio/female/relaxed/warmup/opening/${opening.templateId}.m4a`,
       cueId: opening.id,
     }));
     expect(languageDirection.getCurrentLanguage()).toBe('en');
@@ -134,6 +135,102 @@ describe('WorkoutSessionService completion integration', () => {
     expect(completedSession.status).toBe('completed');
     expect(completedSession.completionReason).toBe('timeline_completed');
     expect(completedSession.completedAt).toEqual(workoutEngine.getSnapshot()?.completedAt ?? null);
+    cleanupTimers();
+  }));
+
+  it('plays the three recordings only on completion callbacks with the timer already stopped', fakeAsync(() => {
+    workoutSetupState.getSnapshot.and.returnValue({
+      ...workoutSetupState.getSnapshot(), coachingTone: 'calm',
+    });
+    const session = initializeSession();
+    TestBed.tick();
+    workoutAudio.handlePresentedCue.calls.reset();
+    workoutEngine.restore(session.timeline, { elapsedSeconds: 599, status: 'running' });
+    tick(1000);
+    TestBed.tick();
+    const completed = expectSession(service.completeCurrentSession());
+    expect(completed.actualDurationSeconds).toBe(600);
+    expect(workoutEngine.getSnapshot()?.remainingSeconds).toBe(0);
+    tick(60000);
+    expect(workoutAudio.handlePresentedCue).toHaveBeenCalledTimes(1);
+    for (const group of ['closure', 'gratitude', 'movingon']) {
+      const [cue, audio, advance] = workoutAudio.handlePresentedCue.calls.mostRecent().args;
+      expect(cue.templateId).toContain('cooldown_' + group);
+      expect(service.guidanceCue()).toBe(cue);
+      expect(audio?.id).toBe(cue.audioId);
+      advance!();
+      advance!();
+    }
+    expect(service.guidanceCue()).toBeNull();
+    expect(service.completeCurrentSession()?.completedAt).toEqual(completed.completedAt);
+    expect(workoutAudio.handlePresentedCue).toHaveBeenCalledTimes(3);
+    cleanupTimers();
+  }));
+
+  it('stops guidance on skip and ignores late completion callbacks', fakeAsync(() => {
+    workoutSetupState.getSnapshot.and.returnValue({
+      ...workoutSetupState.getSnapshot(), coachingTone: 'calm',
+    });
+    initializeSession();
+    TestBed.tick();
+    workoutAudio.handlePresentedCue.calls.reset();
+    workoutEngine.complete('timeline_completed');
+    TestBed.tick();
+    const advance = workoutAudio.handlePresentedCue.calls.mostRecent().args[2]!;
+    workoutAudio.stop.calls.reset();
+    service.skipGuidance();
+    advance();
+    expect(workoutAudio.stop).toHaveBeenCalledTimes(1);
+    expect(service.guidanceCue()).toBeNull();
+    expect(workoutAudio.handlePresentedCue).toHaveBeenCalledTimes(1);
+    cleanupTimers();
+  }));
+
+  it('bypasses guidance for a manual finish even with a matching catalog', fakeAsync(() => {
+    workoutSetupState.getSnapshot.and.returnValue({
+      ...workoutSetupState.getSnapshot(), coachingTone: 'calm',
+    });
+    initializeSession();
+    TestBed.tick();
+    workoutAudio.handlePresentedCue.calls.reset();
+    service.completeCurrentSession();
+    TestBed.tick();
+    expect(service.guidanceCue()).toBeNull();
+    expect(workoutAudio.handlePresentedCue).not.toHaveBeenCalled();
+    cleanupTimers();
+  }));
+
+  it('restores a completed session without replaying guidance or losing the save marker', fakeAsync(() => {
+    workoutSetupState.getSnapshot.and.returnValue({
+      ...workoutSetupState.getSnapshot(), coachingTone: 'calm',
+    });
+    const session = initializeSession();
+    service.clearSession();
+    flushMicrotasks();
+    const completedAt = new Date(session.startedAt.getTime() + 600000);
+    const saved = JSON.stringify({
+      version: 1, engineStatus: 'completed', elapsedSeconds: 600, historySaved: true,
+      persistedAt: completedAt, liveActivityId: null,
+      session: {
+        ...session, status: 'completed', actualDurationSeconds: 600,
+        completedAt, completionReason: 'timeline_completed',
+      },
+    });
+    expect(service['parsePersistedActiveSession'](saved)).not.toBeNull();
+    void Preferences.set({ key: 'activeWorkoutSession', value: saved });
+    flushMicrotasks();
+    workoutAudio.handlePresentedCue.calls.reset();
+    void service.restorePersistedActiveSession();
+    flushMicrotasks();
+    TestBed.tick();
+    const restored = initializeSession();
+    expect(restored.completedAt).toEqual(completedAt);
+    expect(restored.startedAt).toEqual(session.startedAt);
+    expect(restored.timeline.completion.guidance).toEqual(session.timeline.completion.guidance);
+    expect(workoutEngine.getSnapshot()?.status).toBe('completed');
+    expect(service.guidanceCue()).toBeNull();
+    expect(service.isHistorySaved()).toBeTrue();
+    expect(workoutAudio.handlePresentedCue).not.toHaveBeenCalled();
     cleanupTimers();
   }));
 

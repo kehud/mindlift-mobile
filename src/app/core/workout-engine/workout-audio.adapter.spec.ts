@@ -79,6 +79,36 @@ describe('WorkoutAudioAdapter', () => {
     expect(createAudio).toHaveBeenCalledTimes(1);
   });
 
+  it('notifies once on end or error and ignores stale events after stop', () => {
+    const done = jasmine.createSpy('done');
+    adapter.handlePresentedCue(cue, audio, done);
+    const ended = elements[0].onended!;
+    expect(done).not.toHaveBeenCalled();
+    ended.call(elements[0], new Event('ended'));
+    ended.call(elements[0], new Event('ended'));
+    expect(done).toHaveBeenCalledTimes(1);
+    adapter.handlePresentedCue({ ...cue, id: 'second' }, audio, done);
+    elements[1].onerror!.call(elements[1], new Event('error'));
+    expect(done).toHaveBeenCalledTimes(2);
+    adapter.handlePresentedCue({ ...cue, id: 'third' }, audio, done);
+    const stale = elements[2].onended!;
+    adapter.stop();
+    stale.call(elements[2], new Event('ended'));
+    expect(done).toHaveBeenCalledTimes(2);
+  });
+
+  it('continues guidance when playback is rejected or audio is missing', async () => {
+    const done = jasmine.createSpy('done');
+    adapter.handlePresentedCue(cue, undefined, done);
+    expect(done).toHaveBeenCalledTimes(1);
+    adapter.pause();
+    adapter.handlePresentedCue(cue, audio, done);
+    elements[0].play.and.rejectWith(new Error('Blocked'));
+    adapter.resume();
+    await Promise.resolve();
+    expect(done).toHaveBeenCalledTimes(2);
+  });
+
   it('holds a presented clip while paused until resume', () => {
     adapter.pause();
     adapter.handlePresentedCue(cue, audio);

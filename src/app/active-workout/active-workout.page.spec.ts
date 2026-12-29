@@ -3,6 +3,8 @@ import { CUSTOM_ELEMENTS_SCHEMA, signal, type WritableSignal } from '@angular/co
 import { ComponentFixture, fakeAsync, TestBed, tick } from '@angular/core/testing';
 import { Router } from '@angular/router';
 
+import { LanguageDirectionService } from '../core/i18n/language-direction.service';
+import type { WorkoutCue } from '../core/workout-engine/models/workout-timeline.models';
 import type { WorkoutEngineRuntimeSnapshot } from '../core/workout-engine/models/workout-engine-runtime.models';
 import { generateWorkoutTimeline } from '../core/workout-engine/workout-timeline-generator';
 import { WorkoutEngineService } from '../core/workout-engine/workout-engine.service';
@@ -16,6 +18,7 @@ describe('ActiveWorkoutPage automatic completion integration', () => {
   let router: jasmine.SpyObj<Router>;
   let workoutHistoryService: jasmine.SpyObj<WorkoutHistoryService>;
   let workoutSessionService: jasmine.SpyObj<WorkoutSessionService>;
+  let guidance: WritableSignal<WorkoutCue | null>;
   let engineSnapshot: WritableSignal<WorkoutEngineRuntimeSnapshot | null>;
 
   beforeEach(async () => {
@@ -26,11 +29,29 @@ describe('ActiveWorkoutPage automatic completion integration', () => {
       ['saveCompletedWorkout'],
     );
     workoutHistoryService.saveCompletedWorkout.and.resolveTo();
+    guidance = signal<WorkoutCue | null>(null);
     workoutSessionService = jasmine.createSpyObj<WorkoutSessionService>(
       'WorkoutSessionService',
-      ['initializeFromSetup', 'completeCurrentSession'],
+      ['initializeFromSetup', 'completeCurrentSession', 'skipGuidance', 'isHistorySaved', 'markHistorySaved'],
+      { guidanceCue: guidance },
     );
-    workoutSessionService.completeCurrentSession.and.returnValue({ status: 'completed' } as WorkoutSession);
+    workoutSessionService.skipGuidance.and.callFake(() => guidance.set(null));
+    const completed = createCompletedSnapshot();
+    const setup = {
+      workoutType: 'full-body', durationMinutes: 10, coachingTone: 'calm', mainGoal: 'stay focused',
+    } as const;
+    const startedAt = new Date(completed.completedAt!.getTime() - completed.elapsedSeconds * 1000);
+    workoutSessionService.completeCurrentSession.and.returnValue({
+      ...setup,
+      timeline: generateWorkoutTimeline({
+        ...setup, language: 'he', plannedDurationSeconds: completed.elapsedSeconds, createdAt: startedAt,
+      }, []),
+      startedAt,
+      actualDurationSeconds: completed.elapsedSeconds,
+      completedAt: completed.completedAt,
+      completionReason: completed.completionReason,
+      status: 'completed',
+    });
     engineSnapshot = signal<WorkoutEngineRuntimeSnapshot | null>(null);
 
     await TestBed.configureTestingModule({
@@ -51,11 +72,11 @@ describe('ActiveWorkoutPage automatic completion integration', () => {
 
   it('shows the active phase labels while the timer and progress use the full duration', async () => {
     const timeline = generateWorkoutTimeline({
-      workoutType: 'strength', durationMinutes: 10, plannedDurationSeconds: 600,
+      workoutType: 'full-body', durationMinutes: 10, plannedDurationSeconds: 600,
       coachingTone: 'calm', language: 'he', mainGoal: 'stay focused',
     }, []);
     workoutSessionService.initializeFromSetup.and.resolveTo({
-      workoutType: 'strength', durationMinutes: 10, coachingTone: 'calm', mainGoal: 'stay focused',
+      workoutType: 'full-body', durationMinutes: 10, coachingTone: 'calm', mainGoal: 'stay focused',
       timeline, startedAt: new Date(), actualDurationSeconds: null, completedAt: null,
       completionReason: null, status: 'active',
     });
@@ -112,7 +133,39 @@ describe('ActiveWorkoutPage automatic completion integration', () => {
     expect(host.querySelectorAll('[dir]').length).toBe(1);
   });
 
+  it('waits for guidance and lets the localized skip action open Summary exactly once', fakeAsync(() => {
+    fixture.componentInstance.isLoading.set(false);
+    guidance.set({ text: 'Final reflection' } as WorkoutCue);
+    engineSnapshot.set(createCompletedSnapshot());
+    fixture.detectChanges();
+    tick();
+    fixture.detectChanges();
+    expect(router.navigateByUrl).not.toHaveBeenCalled();
+    const skip: HTMLButtonElement = fixture.nativeElement.querySelector('.skip-guidance');
+    expect(skip.textContent?.trim()).toBe('Skip to Summary');
+    TestBed.inject(LanguageDirectionService).language.set('he');
+    fixture.detectChanges();
+    expect(skip.textContent?.trim()).toBe('דילוג לסיכום');
+    skip.click();
+    fixture.detectChanges();
+    tick();
+    expect(workoutSessionService.skipGuidance).toHaveBeenCalledTimes(1);
+    expect(router.navigateByUrl).toHaveBeenCalledOnceWith('/summary');
+    expect(workoutHistoryService.saveCompletedWorkout).toHaveBeenCalledTimes(1);
+  }));
+
+  it('opens Summary without another history write on completed recovery', fakeAsync(() => {
+    workoutSessionService.isHistorySaved.and.returnValue(true);
+    fixture.componentInstance.isLoading.set(false);
+    engineSnapshot.set(createCompletedSnapshot());
+    fixture.detectChanges();
+    tick();
+    expect(workoutHistoryService.saveCompletedWorkout).not.toHaveBeenCalled();
+    expect(router.navigateByUrl).toHaveBeenCalledOnceWith('/summary');
+  }));
+
   it('navigates to Summary only once when the engine completes automatically', fakeAsync(() => {
+    fixture.componentInstance.isLoading.set(false);
     engineSnapshot.set(createCompletedSnapshot());
     fixture.detectChanges();
     tick();
@@ -131,7 +184,7 @@ function createCompletedSnapshot(): WorkoutEngineRuntimeSnapshot {
     activeStepId: null,
     activeCueId: null,
     currentCue: null,
-    elapsedSeconds: 120,
+    elapsedSeconds: 600,
     remainingSeconds: 0,
     completedAt: new Date('2026-07-14T12:00:00.000Z'),
     completionReason: 'timeline_completed',

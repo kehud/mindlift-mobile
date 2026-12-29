@@ -1,4 +1,4 @@
-import { effect, inject, Injectable, OnDestroy } from '@angular/core';
+import { effect, inject, Injectable, OnDestroy, signal } from '@angular/core';
 import { Capacitor } from '@capacitor/core';
 import { Preferences } from '@capacitor/preferences';
 
@@ -7,7 +7,7 @@ import type { WorkoutEngineRuntimeSnapshot } from '../workout-engine/models/work
 import { WorkoutAudioAdapter } from '../workout-engine/workout-audio.adapter';
 import { WorkoutContentService } from '../workout-engine/workout-content.service';
 import { WorkoutEngineService } from '../workout-engine/workout-engine.service';
-import type { WorkoutStep, WorkoutTimeline } from '../workout-engine/models/workout-timeline.models';
+import type { WorkoutCue, WorkoutStep, WorkoutTimeline } from '../workout-engine/models/workout-timeline.models';
 import { generateWorkoutTimeline } from '../workout-engine/workout-timeline-generator';
 import { WorkoutSetupStateService } from '../workout-setup/workout-setup-state.service';
 import type { WorkoutSetup } from '../workout-setup/workout-setup.model';
@@ -24,10 +24,11 @@ import type { WorkoutSession } from './workout-session.model';
 const MVP_WORKOUT_CONTENT_LANGUAGE: MindLiftLanguage = 'he';
 const ACTIVE_WORKOUT_SESSION_PREFERENCES_KEY = 'activeWorkoutSession';
 
-type PersistedWorkoutEngineStatus = 'running' | 'paused' | 'boosting';
+type PersistedWorkoutEngineStatus = 'running' | 'paused' | 'boosting' | 'completed';
 
 interface PersistedWorkoutSession {
   version: 1;
+  historySaved?: boolean;
   persistedAt: string;
   engineStatus: PersistedWorkoutEngineStatus;
   elapsedSeconds: number;
@@ -46,6 +47,9 @@ export class WorkoutSessionService implements OnDestroy {
   private readonly workoutSetupState = inject(WorkoutSetupStateService);
 
   private currentSession: WorkoutSession | null = null;
+  private readonly guidanceState = signal<WorkoutCue | null>(null);
+  readonly guidanceCue = this.guidanceState.asReadonly();
+  private historySaved = false;
   private handledCueEventCount = 0;
   private liveActivityId: string | null = null;
   private liveActivityStartPromise: Promise<string | null> | null = null;
@@ -68,7 +72,6 @@ export class WorkoutSessionService implements OnDestroy {
 
     if (status === 'completed') {
       this.applyCompletedEngineSnapshot(this.workoutEngine.getSnapshot());
-      this.workoutAudio.stop();
       this.handledCueEventCount = cueEvents.length;
       return;
     }
@@ -148,7 +151,7 @@ export class WorkoutSessionService implements OnDestroy {
   }
 
   async initializeFromSetup(): Promise<WorkoutSession | null> {
-    if (this.currentSession?.status === 'active') {
+    if (this.currentSession?.status === 'active' || this.currentSession?.completionReason === 'timeline_completed') {
       return this.getCurrentSession();
     }
 
@@ -161,6 +164,7 @@ export class WorkoutSessionService implements OnDestroy {
 
     const setup = this.workoutSetupState.getSnapshot();
     const startedAt = new Date();
+    this.historySaved = false;
 
     this.currentSession = {
       workoutType: setup.workoutType!,
@@ -204,7 +208,31 @@ export class WorkoutSessionService implements OnDestroy {
     return this.getCurrentSession();
   }
 
+  skipGuidance(): void {
+    if (this.guidanceState()) {
+      this.guidanceState.set(null);
+      this.workoutAudio.stop();
+    }
+  }
+
+  isHistorySaved(): boolean {
+    return this.historySaved;
+  }
+
+  markHistorySaved(session: WorkoutSession): void {
+    const snapshot = this.workoutEngine.getSnapshot();
+    if (session.timeline !== this.currentSession?.timeline || snapshot?.status !== 'completed') {
+      return;
+    }
+    this.historySaved = true;
+    if (session.completionReason === 'timeline_completed') {
+      this.persistActiveSession(session, snapshot);
+    }
+  }
+
   clearSession(): void {
+    this.guidanceState.set(null);
+    this.historySaved = false;
     this.workoutAudio.reset();
     this.handledCueEventCount = 0;
     this.currentSession = null;
@@ -230,6 +258,7 @@ export class WorkoutSessionService implements OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.guidanceState.set(null);
     this.presentedCueAudioEffect.destroy();
     this.liveActivityUpdateEffect.destroy();
     this.activeSessionPersistenceEffect.destroy();
@@ -237,7 +266,7 @@ export class WorkoutSessionService implements OnDestroy {
   }
 
   async restorePersistedActiveSession(): Promise<boolean> {
-    if (this.currentSession?.status === 'active') {
+    if (this.currentSession?.status === 'active' || this.currentSession?.completionReason === 'timeline_completed') {
       return true;
     }
 
@@ -256,17 +285,14 @@ export class WorkoutSessionService implements OnDestroy {
       return false;
     }
 
-    const elapsedSeconds = persisted.engineStatus === 'paused'
-      ? persisted.elapsedSeconds
-      : persisted.elapsedSeconds + Math.max(Math.floor((restoredAt.getTime() - persistedAt.getTime()) / 1000), 0);
+    const elapsedSinceSave = Math.max(Math.floor((restoredAt.getTime() - persistedAt.getTime()) / 1000), 0);
+    const elapsedSeconds = persisted.engineStatus === 'completed'
+      ? timelineDurationSeconds
+      : persisted.elapsedSeconds + (persisted.engineStatus === 'paused' ? 0 : elapsedSinceSave);
     const clampedElapsedSeconds = Math.min(Math.max(elapsedSeconds, 0), timelineDurationSeconds);
 
-    if (clampedElapsedSeconds >= timelineDurationSeconds) {
-      await this.removePersistedActiveSession();
-      return false;
-    }
-
     this.currentSession = persisted.session;
+    this.historySaved = persisted.engineStatus === 'completed' && persisted.historySaved === true;
     this.handledCueEventCount = 0;
     this.liveActivityId = persisted.liveActivityId;
     this.liveActivityMayExist = true;
@@ -274,25 +300,35 @@ export class WorkoutSessionService implements OnDestroy {
     this.lastLiveActivityUpdateKey = null;
     this.workoutAudio.reset();
     this.workoutEngine.restore(this.currentSession.timeline, {
-      status: persisted.engineStatus === 'paused' ? 'paused' : 'running',
+      status: persisted.engineStatus === 'paused' && clampedElapsedSeconds < timelineDurationSeconds
+        ? 'paused' : 'running',
       elapsedSeconds: clampedElapsedSeconds,
       restoredAt,
     });
 
     const snapshot = this.workoutEngine.getSnapshot();
-    if (snapshot) {
+    if (snapshot?.status === 'completed') {
+      // An expired or interrupted workout goes straight to Summary, without replaying guidance.
+      if (this.currentSession.status === 'completed') {
+        void this.completeLiveActivity(snapshot);
+      } else {
+        this.applyCompletedEngineSnapshot(snapshot, false);
+      }
+    } else if (snapshot) {
       await this.updateLiveActivity(this.currentSession, snapshot);
     }
 
     return true;
   }
 
-  private applyCompletedEngineSnapshot(engineSnapshot: WorkoutEngineRuntimeSnapshot | null): boolean {
+  private applyCompletedEngineSnapshot(engineSnapshot: WorkoutEngineRuntimeSnapshot | null, playGuidance = true): boolean {
     if (!this.currentSession || !engineSnapshot || engineSnapshot.status !== 'completed') {
       return false;
     }
 
-    const wasCompleted = this.currentSession.status === 'completed';
+    if (this.currentSession.status === 'completed') {
+      return true;
+    }
     this.workoutAudio.stop();
     this.currentSession = {
       ...this.currentSession,
@@ -302,13 +338,44 @@ export class WorkoutSessionService implements OnDestroy {
       status: 'completed',
     };
 
-    if (!wasCompleted) {
-      void this.workoutHaptics.workoutCompleted();
-      void this.completeLiveActivity(engineSnapshot);
+    void this.workoutHaptics.workoutCompleted();
+    void this.completeLiveActivity(engineSnapshot);
+    if (engineSnapshot.completionReason === 'timeline_completed') {
+      this.persistActiveSession(this.currentSession, engineSnapshot);
+      if (playGuidance && this.currentSession.timeline.completion.guidance?.length) {
+        this.workoutAudio.resume();
+        this.playGuidance(0);
+      }
+    } else {
       this.clearPersistedActiveSession();
     }
-
     return true;
+  }
+
+  private playGuidance(index: number): void {
+    const guidance = this.currentSession?.timeline.completion.guidance;
+    const item = guidance?.[index];
+    if (!item) {
+      this.guidanceState.set(null);
+      return;
+    }
+    const { cue, audio } = item;
+    if (!cue?.audioId || !audio?.sourceUrl || audio.id !== cue.audioId) {
+      this.playGuidance(index + 1);
+      return;
+    }
+    this.guidanceState.set(cue);
+    const advance = () => {
+      if (this.guidanceState() === cue) {
+        this.playGuidance(index + 1);
+      }
+    };
+    try {
+      this.workoutAudio.handlePresentedCue(cue, audio, advance);
+    } catch (error) {
+      console.error('Failed to play completion guidance.', error);
+      advance();
+    }
   }
 
   private generateTimelineFromSetup(setup: WorkoutSetup, startedAt: Date): WorkoutTimeline {
@@ -516,6 +583,7 @@ export class WorkoutSessionService implements OnDestroy {
     }
 
     const persistenceKey = [
+      this.historySaved,
       snapshot.status,
       snapshot.status === 'paused' ? snapshot.elapsedSeconds : snapshot.activeStepId,
       this.liveActivityId ?? 'existing-live-activity',
@@ -529,6 +597,7 @@ export class WorkoutSessionService implements OnDestroy {
 
     const persistedSession: PersistedWorkoutSession = {
       version: 1,
+      historySaved: this.historySaved,
       persistedAt: new Date().toISOString(),
       engineStatus: snapshot.status,
       elapsedSeconds: snapshot.elapsedSeconds,
@@ -636,10 +705,16 @@ export class WorkoutSessionService implements OnDestroy {
       && isWorkoutDuration(typeof session['durationMinutes'] === 'number' ? session['durationMinutes'] : null)
       && isCoachingTone(typeof session['coachingTone'] === 'string' ? session['coachingTone'] : null)
       && typeof session['mainGoal'] === 'string'
-      && session['status'] === 'active'
-      && session['actualDurationSeconds'] === null
-      && session['completedAt'] === null
-      && session['completionReason'] === null
+      && (value['engineStatus'] === 'completed'
+        ? session['status'] === 'completed'
+          && session['completionReason'] === 'timeline_completed'
+          && typeof session['completedAt'] === 'string'
+          && Number.isFinite(Date.parse(session['completedAt']))
+          && session['actualDurationSeconds'] === value['elapsedSeconds']
+        : session['status'] === 'active'
+          && session['actualDurationSeconds'] === null
+          && session['completedAt'] === null
+          && session['completionReason'] === null)
       && typeof session['startedAt'] === 'string'
       && this.isValidTimelineShape(session['timeline'])
     );
@@ -660,7 +735,7 @@ export class WorkoutSessionService implements OnDestroy {
       session: {
         ...persisted.session,
         startedAt,
-        completedAt: null,
+        completedAt: persisted.session.completedAt ? new Date(persisted.session.completedAt) : null,
         timeline: {
           ...persisted.session.timeline,
           createdAt,
@@ -682,7 +757,7 @@ export class WorkoutSessionService implements OnDestroy {
   }
 
   private isPersistedWorkoutEngineStatus(value: unknown): value is PersistedWorkoutEngineStatus {
-    return value === 'running' || value === 'paused' || value === 'boosting';
+    return value === 'completed' || value === 'running' || value === 'paused' || value === 'boosting';
   }
 
   private isValidTimelineShape(value: unknown): value is WorkoutTimeline {

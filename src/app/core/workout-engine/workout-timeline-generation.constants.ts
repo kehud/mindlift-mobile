@@ -24,6 +24,15 @@ export const WORKOUT_CUE_INTERVAL_SECONDS_BY_LEVEL = {
 
 export const WORKOUT_FIRST_MAIN_CUE_OFFSET_SECONDS = 120;
 export const WORKOUT_WARMUP_DURATION_RATIO = 0.1;
+export const WORKOUT_MIDPOINT_MIN_SECONDS = 10 * 60;
+
+// Longest bundled clip per group, rounded up to whole seconds.
+export const WORKOUT_WARMUP_CUES = [
+  { minSeconds: 0, slot: 'intro', category: 'focus', duration: 18 },
+  { minSeconds: 10 * 60, slot: 'step-instruction', category: 'mental', duration: 20 },
+  { minSeconds: 15 * 60, slot: 'encouragement', category: 'motivation', duration: 18 },
+] as const;
+
 export const WORKOUT_MINIMUM_CUE_GAP_SECONDS = 90;
 export const WORKOUT_MISSED_CUE_THRESHOLD_SECONDS = 60;
 export const WORKOUT_BOOST_COOLDOWN_SECONDS = 30;

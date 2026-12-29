@@ -21,7 +21,7 @@
 
       <section class="progress-region" aria-label="Workout progress">
         <div class="phase-row">
-          <span>{{ activeStep()?.title || 'Warm-up' }}</span>
+          <span>{{ guidanceCue() ? completedLabel() : (activeStep()?.title || 'Warm-up') }}</span>
           <time [attr.aria-label]="'Elapsed time ' + elapsedTime()">{{ elapsedTime() }}</time>
           <span>Finish</span>
         </div>
@@ -44,7 +44,13 @@
         <p class="cue-copy" dir="auto">{{ cueContent().text }}</p>
       </section>
 
-      <footer class="workout-actions">
+      <footer class="workout-actions" *ngIf="guidanceCue()">
+        <button class="boost-button skip-guidance" type="button" (click)="skipGuidance()">
+          {{ skipLabel() }}
+        </button>
+      </footer>
+
+      <footer class="workout-actions" *ngIf="!isCompleted()">
         <button class="boost-button" type="button" disabled aria-label="Boost Me is coming soon">
           <span class="bolt" aria-hidden="true">ϟ</span>
           <span>BOOST ME</span>

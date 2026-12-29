@@ -23,7 +23,9 @@ import {
   WORKOUT_FIRST_MAIN_CUE_OFFSET_SECONDS,
   WORKOUT_MAIN_CUE_DURATION_RULES,
   WORKOUT_MAIN_CUE_PATTERN,
+  WORKOUT_MIDPOINT_MIN_SECONDS,
   WORKOUT_MINIMUM_CUE_GAP_SECONDS,
+  WORKOUT_WARMUP_CUES,
   WORKOUT_WARMUP_DURATION_RATIO,
 } from './workout-timeline-generation.constants';
 import type { WorkoutCueIntervalLevel } from './workout-timeline-generation.constants';
@@ -43,7 +45,7 @@ export interface WorkoutTimelineGenerationInput {
 }
 
 interface CuePlan {
-  role: 'opening' | 'main' | 'closing';
+  role: 'guidance' | 'opening' | 'warmup' | 'main' | 'midpoint' | 'closing';
   stepId: string;
   stepType: WorkoutStepType;
   slot: WorkoutCueTemplateSlot;
@@ -83,25 +85,55 @@ export function generateWorkoutTimeline(
     opening: createStableId('step', [timelineId, 'opening', 0]),
     workout: createStableId('step', [timelineId, 'workout', 1]),
   };
-  const templateUseCounts = new Map<string, number>();
-  const openingCue = buildCue({
-    role: 'opening',
-    stepId: stepIds.opening,
-    stepType: 'warmup',
-    slot: 'intro',
-    category: 'focus',
-    offsetSeconds: 0,
-    order: 0,
-  }, input, timelineId, templates, templateUseCounts);
-  const mainCues = getMainCueOffsets(plannedDurationSeconds, cueIntervalSeconds, warmupDurationSeconds).map((offsetSeconds, index) => buildCue({
-    role: 'main',
-    stepId: stepIds.workout,
-    stepType: 'work',
-    slot: 'step-instruction',
-    category: WORKOUT_MAIN_CUE_PATTERN[index % WORKOUT_MAIN_CUE_PATTERN.length],
-    offsetSeconds,
-    order: index + 1,
-  }, input, timelineId, templates, templateUseCounts));
+  const templatePools = new Map<string, TemplatePool>();
+  const hasTemplate = (criteria: CueCriteria) => getMatchingTemplates(templates, criteria, input).length > 0;
+  const warmup = WORKOUT_WARMUP_CUES.filter(({ minSeconds, slot, category }) =>
+    plannedDurationSeconds >= minSeconds
+    && (slot === 'intro' || hasTemplate({ stepType: 'warmup', slot, category })),
+  );
+  // Share silence between recordings and leave one equal pause before work.
+  const playbackSeconds = warmup.reduce((sum, cue) => sum + cue.duration, 0);
+  const pause = Math.max(0, warmupDurationSeconds - playbackSeconds) / warmup.length;
+  let nextStart = 0;
+  const warmupCues = warmup.map(({ slot, category, duration }, order) => {
+    const offsetSeconds = Math.floor(nextStart);
+    nextStart += duration + pause;
+    return buildCue({
+      role: order === 0 ? 'opening' : 'warmup',
+      stepId: stepIds.opening,
+      stepType: 'warmup',
+      slot, category, offsetSeconds, order,
+    }, input, timelineId, templates, templatePools);
+  });
+
+  const regular: CueCriteria = { stepType: 'work', slot: 'encouragement', category: 'motivation' };
+  const midpoint: CueCriteria = { stepType: 'work', slot: 'boost', category: 'motivation' };
+  const useRegular = hasTemplate(regular);
+  const includeMidpoint = plannedDurationSeconds >= WORKOUT_MIDPOINT_MIN_SECONDS && hasTemplate(midpoint);
+  const halfway = Math.floor(plannedDurationSeconds / 2);
+  const offsets = getMainCueOffsets(plannedDurationSeconds, cueIntervalSeconds, warmupDurationSeconds);
+  const plans: CuePlan[] = [];
+  offsets.forEach((offsetSeconds, index) => {
+    if (includeMidpoint && Math.abs(offsetSeconds - halfway) < WORKOUT_MINIMUM_CUE_GAP_SECONDS) {
+      return;
+    }
+    plans.push({
+      role: 'main',
+      stepId: stepIds.workout,
+      stepType: 'work',
+      slot: useRegular ? regular.slot : 'step-instruction',
+      category: useRegular ? regular.category : WORKOUT_MAIN_CUE_PATTERN[index % WORKOUT_MAIN_CUE_PATTERN.length],
+      offsetSeconds,
+      order: index + 1,
+    });
+  });
+  if (includeMidpoint) {
+    plans.push({
+      ...midpoint, role: 'midpoint', stepId: stepIds.workout, offsetSeconds: halfway, order: 0,
+    });
+    plans.sort((a, b) => a.offsetSeconds - b.offsetSeconds);
+  }
+  const mainCues = plans.map(plan => buildCue(plan, input, timelineId, templates, templatePools));
   const closingCue = buildCue({
     role: 'closing',
     stepId: stepIds.workout,
@@ -109,9 +141,21 @@ export function generateWorkoutTimeline(
     slot: 'completion',
     category: 'reflection',
     offsetSeconds: plannedDurationSeconds,
-    order: mainCues.length + 1,
-  }, input, timelineId, templates, templateUseCounts);
-  const cueResults = [openingCue, ...mainCues, closingCue];
+    order: offsets.length + 1,
+  }, input, timelineId, templates, templatePools);
+  const guidanceSlots = ['transition', 'step-instruction', 'completion'] as const;
+  const recordings = templates.filter(template => template.audio?.sourceUrl && template.channel === 'spoken');
+  const guidance: { cue: WorkoutCue; audio: WorkoutAudio }[] = [];
+  guidanceSlots.forEach((slot: WorkoutCueTemplateSlot, order: number) => {
+    const { cue, audio } = buildCue({
+      role: 'guidance', stepId: stepIds.workout, stepType: 'cooldown', slot,
+      category: 'reflection', offsetSeconds: plannedDurationSeconds, order,
+    }, input, timelineId, recordings, templatePools);
+    if (audio) {
+      guidance.push({ cue, audio });
+    }
+  });
+  const cueResults = [...warmupCues, ...mainCues, closingCue];
   const workoutDurationSeconds = plannedDurationSeconds - warmupDurationSeconds;
 
   return {
@@ -133,7 +177,7 @@ export function generateWorkoutTimeline(
         'Prepare for the workout.',
         0,
         warmupDurationSeconds,
-        [openingCue],
+        warmupCues,
       ),
       createStep(
         stepIds.workout,
@@ -149,6 +193,7 @@ export function generateWorkoutTimeline(
     audio: getCueAudio(cueResults),
     boosts: [],
     completion: {
+      ...(guidance.length ? { guidance } : {}),
       id: createStableId('completion', [timelineId, plannedDurationSeconds]),
       status: 'completed',
       title: 'Workout complete',
@@ -190,19 +235,19 @@ function buildCue(
   input: Readonly<WorkoutTimelineGenerationInput>,
   timelineId: WorkoutTimelineId,
   templates: readonly WorkoutCueTemplate[],
-  templateUseCounts: Map<string, number>,
+  templatePools: Map<string, TemplatePool>,
 ): GeneratedCue {
-  const template = selectTemplate(plan, input, timelineId, templates, templateUseCounts);
+  const template = selectTemplate(plan, input, templates, templatePools);
   const cueId = createStableId('cue', [
     timelineId,
     plan.role,
     plan.order,
     plan.category,
     plan.offsetSeconds,
-    template.id,
+    template?.id,
   ]);
-  const text = renderTemplateText(template, input, plan.category);
-  const audio = template.audio?.sourceUrl
+  const text = template ? renderTemplateText(template, input, plan.category) : input.mainGoal;
+  const audio = template?.audio?.sourceUrl
     ? {
       id: createStableId('audio', [timelineId, cueId, template.id]),
       role: template.audio.role,
@@ -217,11 +262,11 @@ function buildCue(
     cue: {
       id: cueId,
       stepId: plan.stepId,
-      templateId: template.id,
+      templateId: template?.id,
       category: plan.category,
-      channel: template.channel,
-      timing: template.timing,
-      priority: template.priority,
+      channel: template?.channel ?? 'visual',
+      timing: template?.timing ?? 'during-step',
+      priority: template?.priority ?? 'normal',
       text,
       offsetSeconds: plan.offsetSeconds,
       audioId: audio?.id,
@@ -230,30 +275,50 @@ function buildCue(
   };
 }
 
+interface TemplatePool {
+  items: WorkoutCueTemplate[];
+  next: number;
+}
+
 function selectTemplate(
   plan: CuePlan,
   input: Readonly<WorkoutTimelineGenerationInput>,
-  timelineId: WorkoutTimelineId,
   templates: readonly WorkoutCueTemplate[],
-  templateUseCounts: Map<string, number>,
-): WorkoutCueTemplate {
-  const matches = getMatchingTemplates(templates, plan, input);
-  const pool = matches.length > 0
-    ? matches
-    : getMatchingTemplates(FALLBACK_CUE_TEMPLATES, plan, input);
-  const selectionKey = getTemplateSelectionKey(plan, input);
-  const useCount = templateUseCounts.get(selectionKey) ?? 0;
-  const startIndex = stableNumber([timelineId, selectionKey].join('|')) % pool.length;
-  const template = pool[(startIndex + useCount) % pool.length];
+  templatePools: Map<string, TemplatePool>,
+): WorkoutCueTemplate | undefined {
+  const key = getTemplateSelectionKey(plan, input);
+  let pool = templatePools.get(key);
+  if (!pool) {
+    const matches = getMatchingTemplates(templates, plan, input);
+    const eligible = matches.length ? matches : getMatchingTemplates(FALLBACK_CUE_TEMPLATES, plan, input);
+    if (!eligible.length) {
+      return undefined;
+    }
+    pool = { items: [...eligible], next: 0 };
+    templatePools.set(key, pool);
+  }
 
-  templateUseCounts.set(selectionKey, useCount + 1);
-
-  return template;
+  const { items, next } = pool;
+  if (next === 0 || next === items.length) {
+    const previous = items[next - 1];
+    for (let index = items.length - 1; index > 0; index--) {
+      const other = Math.floor(Math.random() * (index + 1));
+      [items[index], items[other]] = [items[other], items[index]];
+    }
+    if (items.length > 1 && items[0].id === previous?.id) {
+      const other = 1 + Math.floor(Math.random() * (items.length - 1));
+      [items[0], items[other]] = [items[other], items[0]];
+    }
+    pool.next = 0;
+  }
+  return items[pool.next++];
 }
+
+type CueCriteria = Pick<CuePlan, 'stepType' | 'slot' | 'category'>;
 
 function getMatchingTemplates(
   templates: readonly WorkoutCueTemplate[],
-  plan: CuePlan,
+  plan: CueCriteria,
   input: Readonly<WorkoutTimelineGenerationInput>,
 ): readonly WorkoutCueTemplate[] {
   return templates

@@ -499,3 +499,10 @@ ion-content.active-workout-content {
     transition: none;
   }
 }
+
+.boost-button.skip-guidance {
+  display: block;
+  text-align: center;
+  font-size: 16px;
+  cursor: pointer;
+}

@@ -109,6 +109,8 @@ export interface WorkoutBoost {
 }
 
 export interface WorkoutCompletion {
+  // Played in order after the clock stops, outside the timed cue list.
+  guidance?: readonly { cue: WorkoutCue; audio: WorkoutAudio }[];
   id: WorkoutCompletionId;
   status: WorkoutCompletionStatus;
   title: string;
